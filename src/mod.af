@@ -1,0 +1,104 @@
+.needs <std>
+
+import deque from "Collections/deque";
+import unordered_map from "Collections/unordered_map";
+import uni_string from "uni_string";
+import Lock, LockGuard from "concurrency";
+import {nowMs} from "Socket" under clock;
+import {Some, None} from "Utils/option" under opt;
+
+export class Decision {
+    bool allowed = allowed;
+    long retry_ms = retry_ms;
+    fn init(bool allowed, long retry_ms) -> Self { return my; };
+};
+
+unique class Window {
+    local deque::<long> times = deque::<long>(0);
+    mutable usize count = 0;
+    fn init() -> Self { return my; };
+
+    fn prune(long now, long duration) -> void {
+        while my.count > 0 {
+            const long oldest = my.times.peek_front().expect("Missing timestamp");
+            if now - oldest < duration break;
+            const long __removed = my.times.pop_front().expect("Missing timestamp");
+            my.count = my.count - 1;
+        };
+    };
+
+    fn check(long now, long duration, usize limit) -> Decision {
+        my.prune(now, duration);
+        if my.count >= limit {
+            const long oldest = my.times.peek_front().expect("Missing timestamp");
+            return new Decision(false, duration - (now - oldest));
+        };
+        my.times.push_back(now).expect("Could not store timestamp");
+        my.count = my.count + 1;
+        return new Decision(true, #0);
+    };
+
+    fn copyActive(long now, long duration) -> Window {
+        my.prune(now, duration);
+        let copy = new Window();
+        for mutable usize i = 0; i < my.count; i = i + 1 {
+            const long value = my.times.pop_front().expect("Missing timestamp");
+            my.times.push_back(value).expect("Could not restore timestamp");
+            copy.times.push_back(value).expect("Could not copy timestamp");
+            copy.count = copy.count + 1;
+        };
+        return $copy;
+    };
+};
+
+export shared class SlidingWindow {
+    private mutable unordered_map::<uni_string, Window> windows = new unordered_map::<uni_string, Window>();
+    private Lock mutex = new Lock();
+    private usize limit = limit;
+    private long duration_ms = duration_ms;
+    private usize max_keys = max_keys;
+    private mutable long last_now = #0;
+
+    fn init(usize limit, long duration_ms, usize max_keys) -> Self {
+        if (limit == 0) | (duration_ms <= #0) | (max_keys == 0) panic("Invalid sliding window configuration");
+        return my;
+    };
+
+    fn del() -> void { delete my.windows; delete my.mutex; };
+    fn endScope() -> void { my.del(); af_free(my); };
+
+    private fn cleanup(long now) -> void {
+        let replacement = new unordered_map::<uni_string, Window>();
+        let keys = my.windows.keys();
+        for mutable usize i = 0; i < keys.count(); i = i + 1 {
+            let key = keys.get(i).expect("Missing key");
+            let window = my.windows.get(key).expect("Missing window");
+            let active = window.copyActive(now, my.duration_ms);
+            if active.count > 0 replacement.set(key, $active);
+        };
+        delete keys;
+        delete my.windows;
+        my.windows = $replacement;
+    };
+
+    fn checkAt(const uni_string key, mutable long now) -> Decision {
+        const LockGuard __guard = my.mutex.guard();
+        if now < #0 return new Decision(false, #0);
+        if now < my.last_now now = my.last_now;
+        my.last_now = now;
+        match my.windows.get(key) {
+            Some(window) => return window.check(now, my.duration_ms, my.limit),
+            None => {
+                if my.windows.count() >= my.max_keys my.cleanup(now);
+                if my.windows.count() >= my.max_keys return new Decision(false, #0);
+                my.windows.set(key, new Window());
+                const let window = my.windows.get(key).expect("Missing window");
+                return window.check(now, my.duration_ms, my.limit);
+            }
+        };
+    };
+
+    fn check(const uni_string key) -> Decision {
+        return my.checkAt(key, clock.nowMs());
+    };
+};

@@ -1,0 +1,104 @@
+.needs <std>
+
+import HTTPResponse from "HTTP";
+import result from "Utils/result";
+import option from "Utils/option";
+import {Some, None} from "Utils/option" under opt;
+import {accept} from "Utils/result" under res;
+import {long_toString, str_comp} from "strings" under strings;
+import {sha_256} from "Crypto" under crypto;
+import uni_string from "uni_string";
+import SlidingWindow, Decision from "./mod";
+
+export fn decisionResponse(const Decision decision) -> option::<result::<HTTPResponse>> {
+    if decision.allowed return opt.None::<result::<HTTPResponse>>();
+    if decision.retry_ms <= #0 {
+        return opt.Some::<result::<HTTPResponse>>(res.accept::<HTTPResponse>(new HTTPResponse("Rate limiter unavailable\n", "503", "Service Unavailable")));
+    };
+    mutable long seconds = decision.retry_ms / #1000;
+    if decision.retry_ms % #1000 > #0 seconds = seconds + #1;
+    char[32] buffer;
+    strings.long_toString(seconds, buffer);
+    let response = new HTTPResponse("Too many requests\n", "429", "Too Many Requests");
+    response.addHeader("Retry-After", buffer);
+    return opt.Some::<result::<HTTPResponse>>(res.accept::<HTTPResponse>($response));
+};
+
+export fn check(SlidingWindow limiter, const uni_string key) -> option::<result::<HTTPResponse>> {
+    const let decision = limiter.check(key);
+    return decisionResponse(decision);
+};
+
+
+import Server from "HTTP/Server";
+import HTTPMessage from "HTTP";
+import vector from "Collections/Vector";
+import unordered_map from "Collections/unordered_map";
+
+private mutable SlidingWindow configuredLimiter = NULL;
+private mutable adr configuredKey = NULL;
+
+private const adr RATE_TAG = "__af_throttle_enabled";
+
+export fn ENABLE() -> uni_string { return new uni_string(RATE_TAG); };
+
+private fn selected(const vector::<uni_string> metadata) -> bool {
+    for mutable usize i = 0; i < metadata.count(); i = i + 1 {
+        const let tag = metadata.get(i).expect("Missing endpoint metadata");
+        if strings.str_comp(tag.cstr(), RATE_TAG) == 1 return true;
+    };
+    return false;
+};
+
+private fn defaultKey(const Server server, const HTTPMessage message, const vector::<uni_string> metadata) -> option::<uni_string> {
+    match message.getHeader("x-api-key") {
+        Some(value) => if value.len() > 0 return opt.Some::<uni_string>(crypto.sha_256(value).clone()),
+        None => {}
+    };
+    match message.getHeader("api-key") {
+        Some(value) => if value.len() > 0 return opt.Some::<uni_string>(crypto.sha_256(value).clone()),
+        None => {}
+    };
+    match message.getHeader("x-api-token") {
+        Some(value) => if value.len() > 0 return opt.Some::<uni_string>(crypto.sha_256(value).clone()),
+        None => {}
+    };
+    match message.getHeader("authorization") {
+        Some(value) => if value.len() > 0 return opt.Some::<uni_string>(crypto.sha_256(value).clone()),
+        None => {}
+    };
+    return opt.None::<uni_string>();
+};
+
+export fn configure(usize limit, long duration_ms, usize max_keys, * adr keySelector) -> void {
+    if configuredLimiter != NULL panic("Rate middleware is already configured");
+    configuredLimiter = new SlidingWindow(limit, duration_ms, max_keys);
+    configuredKey = keySelector;
+};
+
+export fn before(const Server server, const HTTPMessage message, const vector::<uni_string> metadata) -> option::<result::<HTTPResponse>> {
+    if !selected(metadata) return opt.None::<result::<HTTPResponse>>();
+    if configuredLimiter == NULL {
+        return opt.Some::<result::<HTTPResponse>>(res.accept::<HTTPResponse>(new HTTPResponse("Rate limiter unavailable\n", "503", "Service Unavailable")));
+    };
+    const adr selector = configuredKey;
+    mutable option::<uni_string> keyResult;
+    if selector == NULL {
+        keyResult = defaultKey(server, message, metadata);
+    } else {
+        keyResult = selector(server, message, metadata);
+    };
+    match keyResult {
+        Some(key) => {
+            if key.len() > 0 return check(configuredLimiter, key);
+        },
+        None => {}
+    };
+    return opt.Some::<result::<HTTPResponse>>(res.accept::<HTTPResponse>(new HTTPResponse("Rate limit identity required\n", "401", "Unauthorized")));
+};
+
+export fn hooks() -> unordered_map::<adr, adr> {
+    let map = new unordered_map::<adr, adr>();
+    map.set("beforeMetaResult", before);
+    return map;
+};

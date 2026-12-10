@@ -1,0 +1,43 @@
+.needs <std>
+.needs <test>
+import {describe, it, assertTrue, summary} from "ATest" under test;
+import Server from "HTTP/Server";
+import Middleware from "HTTP/Middleware";
+import Endpoint from "HTTP/Endpoint";
+import HTTPMessage, HTTPResponse, HTTPMethod from "HTTP";
+import unordered_map from "Collections/unordered_map";
+import vector from "Collections/Vector";
+import uni_string from "uni_string";
+import option from "Utils/option";
+import result from "Utils/result";
+import {accept} from "Utils/result" under res;
+import {configure, hooks, ENABLE} from "../http" under rate;
+
+fn key(const Server server, const HTTPMessage message, const vector::<uni_string> metadata) -> option::<uni_string> {
+    return message.getHeader("x-custom-identity");
+};
+fn middleware(const Server server) -> unordered_map::<adr, adr> { return rate.hooks(); };
+fn handler(const Server server, const HTTPMessage message) -> result::<HTTPResponse> {
+    return res.accept::<HTTPResponse>(new HTTPResponse("ok", "200", "OK"));
+};
+fn main() -> int {
+    test.describe("Custom identity", fn () {
+        test.it("uses the configured selector on tagged routes", fn () {
+            rate.configure(1, #60000, 10, key);
+            let server = new Server(0, 1);
+            let __middleware = new Middleware(middleware, server);
+            let tags = new vector::<uni_string>();
+            tags.push_back(rate.ENABLE());
+            let __endpoint = new Endpoint(handler, server, "/", HTTPMethod.GET, $tags);
+            let firstRaw = server.dispatch("GET / HTTP/1.1\r\nx-custom-identity: alice\r\n\r\n");
+            let first = new uni_string(firstRaw);
+            let nextRaw = server.dispatch("GET / HTTP/1.1\r\nx-custom-identity: alice\r\n\r\n");
+            let next = new uni_string(nextRaw);
+            test.assertTrue(first.find("200 OK", 0) >= 0);
+            test.assertTrue(next.find("429 Too Many Requests", 0) >= 0);
+            af_free(firstRaw); af_free(nextRaw);
+        });
+    });
+    test.summary();
+    return 0;
+};

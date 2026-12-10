@@ -1,0 +1,121 @@
+.needs <std>
+.needs <test>
+.needs <Async.gs>
+import {describe, it, assertTrue, assertEqual, summary} from "ATest" under test;
+import uni_string from "uni_string";
+import SlidingWindow, Decision from "../mod";
+import {decisionResponse, configure, hooks, ENABLE} from "../http" under adapter;
+import Server from "HTTP/Server";
+import Middleware from "HTTP/Middleware";
+import Endpoint, AsyncEndpoint from "HTTP/Endpoint";
+import HTTPMessage, HTTPResponse, HTTPMethod from "HTTP";
+import unordered_map from "Collections/unordered_map";
+import vector from "Collections/Vector";
+import option from "Utils/option";
+import result from "Utils/result";
+import {accept} from "Utils/result" under res;
+
+fn middlewareHooks(const Server server) -> unordered_map::<adr, adr> { return adapter.hooks(); };
+fn handler(const Server server, const HTTPMessage message) -> result::<HTTPResponse> {
+    return res.accept::<HTTPResponse>(new HTTPResponse("handler called", "200", "OK"));
+};
+async fn asyncHandler(const Server server, const HTTPMessage message, const uni_string path) -> result::<HTTPResponse> {
+    return res.accept::<HTTPResponse>(new HTTPResponse("async handler called", "200", "OK"));
+};
+
+fn main() -> int {
+    test.describe("Sliding window", fn () {
+        test.it("limits each key and expires at the boundary", fn () {
+            let limiter = new SlidingWindow(2, #1000, 4);
+            let a = new uni_string("a");
+            let b = new uni_string("b");
+            test.assertTrue(limiter.checkAt(a, #100).allowed);
+            test.assertTrue(limiter.checkAt(a, #200).allowed);
+            let denied = limiter.checkAt(a, #300);
+            test.assertTrue(!denied.allowed);
+            test.assertTrue(denied.retry_ms == #800);
+            test.assertTrue(limiter.checkAt(b, #300).allowed);
+            test.assertTrue(limiter.checkAt(a, #1100).allowed);
+            test.assertTrue(!limiter.checkAt(a, #1100).allowed);
+            test.assertTrue(limiter.checkAt(a, #1200).allowed);
+        });
+        test.it("reclaims idle keys while preserving active windows", fn () {
+            let limiter = new SlidingWindow(1, #1000, 2);
+            let a = new uni_string("a");
+            let b = new uni_string("b");
+            let c = new uni_string("c");
+            test.assertTrue(limiter.checkAt(a, #0).allowed);
+            test.assertTrue(limiter.checkAt(b, #500).allowed);
+            test.assertTrue(!limiter.checkAt(c, #600).allowed);
+            test.assertTrue(limiter.checkAt(c, #1000).allowed);
+            test.assertTrue(!limiter.checkAt(b, #1000).allowed);
+            test.assertTrue(!limiter.checkAt(c, #1000).allowed);
+        });
+    });
+    test.describe("HTTP adapter", fn () {
+        test.it("continues or returns a retry response", fn () {
+            let allowed = new Decision(true, #0);
+            test.assertTrue(adapter.decisionResponse(allowed).isNone());
+            let denied = new Decision(false, #1001);
+            let outcome = adapter.decisionResponse(denied);
+            test.assertTrue(outcome.isSome());
+            let result = outcome.expect("Missing response");
+            let response = result.expect("Missing accepted response");
+            let retry = response.getHeader("Retry-After").expect("Missing retry header");
+            test.assertTrue(retry == `2`);
+        });
+    });
+    test.describe("Server middleware", fn () {
+        test.it("short circuits synchronous and async dispatch", fn () {
+            adapter.configure(1, #60000, 10);
+            let server = new Server(0, 1);
+            let __middleware = new Middleware(middlewareHooks, server);
+            test.assertTrue(server.middlewares.count() == 1);
+            test.assertTrue(__middleware.implementations.get("beforeMetaResult").isSome());
+            let tags = new vector::<uni_string>();
+            tags.push_back(adapter.ENABLE());
+            let __endpoint = new Endpoint(handler, server, "/sync", HTTPMethod.GET, $tags);
+            let __public = new Endpoint(handler, server, "/public", HTTPMethod.GET);
+            let asyncTags = new vector::<uni_string>();
+            asyncTags.push_back(adapter.ENABLE());
+            let __asyncEndpoint = new AsyncEndpoint(asyncHandler, server, "/async", HTTPMethod.GET, $asyncTags);
+            let publicRaw = server.dispatch("GET /public HTTP/1.1\r\n\r\n");
+            let publicResponse = new uni_string(publicRaw);
+            test.assertTrue(publicResponse.find("200 OK", 0) >= 0);
+            af_free(publicRaw);
+            let firstRaw = server.dispatch("GET /sync HTTP/1.1\r\nX-API-Key: alice\r\n\r\n");
+            let first = new uni_string(firstRaw);
+            test.assertTrue(first.find("200 OK", 0) >= 0);
+            let blockedRaw = server.dispatch("GET /sync HTTP/1.1\r\nX-API-Key: alice\r\n\r\n");
+            let blocked = new uni_string(blockedRaw);
+            test.assertTrue(blocked.find("429 Too Many Requests", 0) >= 0);
+            test.assertTrue(blocked.find("retry-after", 0) >= 0);
+            let missingRaw = server.dispatch("GET /sync HTTP/1.1\r\n\r\n");
+            let missing = new uni_string(missingRaw);
+            test.assertTrue(missing.find("401 Unauthorized", 0) >= 0);
+            let asyncRaw = run server.dispatchAsync("GET /async HTTP/1.1\r\nAuthorization: Bearer bob\r\n\r\n");
+            let asyncResponse = new uni_string(asyncRaw);
+            test.assertTrue(asyncResponse.find("200 OK", 0) >= 0);
+            let asyncBlockedRaw = run server.dispatchAsync("GET /async HTTP/1.1\r\nAuthorization: Bearer bob\r\n\r\n");
+            let asyncBlocked = new uni_string(asyncBlockedRaw);
+            test.assertTrue(asyncBlocked.find("429 Too Many Requests", 0) >= 0);
+            af_free(firstRaw); af_free(blockedRaw); af_free(missingRaw);
+            af_free(asyncRaw); af_free(asyncBlockedRaw);
+            let priorityRaw = server.dispatch("GET /sync HTTP/1.1\r\nx-api-key: carol\r\napi-key: ignored\r\n\r\n");
+            let priority = new uni_string(priorityRaw);
+            test.assertTrue(priority.find("200 OK", 0) >= 0);
+            let apiRaw = server.dispatch("GET /sync HTTP/1.1\r\napi-key: carol\r\n\r\n");
+            let api = new uni_string(apiRaw);
+            test.assertTrue(api.find("429 Too Many Requests", 0) >= 0);
+            let tokenRaw = server.dispatch("GET /sync HTTP/1.1\r\nx-api-token: carol\r\n\r\n");
+            let token = new uni_string(tokenRaw);
+            test.assertTrue(token.find("429 Too Many Requests", 0) >= 0);
+            let authRaw = server.dispatch("GET /sync HTTP/1.1\r\nauthorization: carol\r\n\r\n");
+            let auth = new uni_string(authRaw);
+            test.assertTrue(auth.find("429 Too Many Requests", 0) >= 0);
+            af_free(priorityRaw); af_free(apiRaw); af_free(tokenRaw); af_free(authRaw);
+        });
+    });
+    test.summary();
+    return 0;
+};
